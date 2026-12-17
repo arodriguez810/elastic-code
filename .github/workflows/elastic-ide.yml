@@ -1,0 +1,279 @@
+# ================================================================
+#  ELASTIC CODE, el IDE (spec docs/spec-elastic-code-ide.md §4 y §13): VS Code oficial + la capa de elastic/ide.
+#  ⚠️ Este archivo VIVE en Flowless (elastic/ide/ci/elastic-ide.yml) pero CORRE en el repo PÚBLICO de descargas
+#  (arodriguez810/elastic-code, .github/workflows/elastic-ide.yml): ahí las Actions no gastan del plan de pago.
+#  Se sube con `elastic/ide/ide.sh ci`. El código no se hace público: cada trabajo lo baja de Flowless (privado) con
+#  FLOWLESS_TOKEN, solo la carpeta elastic/.
+#   · tag `ide-vX.Y.Z` en el repo público (lo sube `ide.sh lanzar`, o «Run workflow» con la versión) → compila los tres
+#     sistemas desde el MISMO tag de Flowless y publica un PRERELEASE.
+#     ⚠️ Nunca `elastic-v*` ni «latest»: la app 0.2.x busca ahí su versión nueva y se instala sola.
+#   · cada lunes → ¿la capa entra en la última versión oficial de VS Code? Solo comprueba.
+#  Secreto del repo público: FLOWLESS_TOKEN (lectura de arodriguez810/flowless). Publicar usa el token propio del repo.
+#  ⚠️ Los registros de un repo público los ve cualquiera: ningún paso imprime código ni secretos.
+# ================================================================
+name: Elastic Code IDE
+
+on:
+  push:
+    tags: ['ide-v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versión (la de elastic/ide/VERSION, sin «ide-v»). Debe existir el tag ide-vX.Y.Z en Flowless.'
+        required: true
+      publicar:
+        description: 'Publicar el prerelease'
+        type: boolean
+        default: true
+  schedule:
+    - cron: '0 11 * * 1'
+
+permissions:
+  contents: read
+
+env:
+  # El tag de Flowless que se compila: el del push, el pedido a mano o, el lunes, la rama principal.
+  FLOWLESS_REF: ${{ github.event_name == 'push' && github.ref_name || (github.event_name == 'workflow_dispatch' && format('ide-v{0}', inputs.version) || 'main') }}
+  ELECTRON_SKIP_BINARY_DOWNLOAD: 1
+  PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: 1
+  COREPACK_ENABLE_DOWNLOAD_PROMPT: 0
+  # @vscode/ripgrep y js-debug bajan de GitHub: sin token se topan con el límite de pedidos anónimos.
+  GITHUB_TOKEN: ${{ github.token }}
+
+jobs:
+  al-dia:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: arodriguez810/flowless
+          ref: ${{ env.FLOWLESS_REF }}
+          token: ${{ secrets.FLOWLESS_TOKEN }}
+          sparse-checkout: elastic
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: ¿Entra la capa en la última oficial?
+        working-directory: elastic/ide
+        run: |
+          ultima=$(./ide.sh ultima | sed 's/.*oficial //') || ultima=$(git ls-remote --tags --refs https://github.com/microsoft/vscode.git | sed -n 's#.*refs/tags/\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -1)
+          git init -q "$RUNNER_TEMP/vscode" && git -C "$RUNNER_TEMP/vscode" fetch -q --depth 1 https://github.com/microsoft/vscode.git "refs/tags/$ultima:refs/tags/$ultima"
+          node scripts/preparar.mjs --vscode "$RUNNER_TEMP/vscode" --tag "$ultima"
+          echo "La capa entra limpia en VS Code $ultima (fijada: $(jq -r .tag upstream.json))." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: La llave con que Open VSX firma es la que fija nuestro parche
+        run: |
+          id=$(curl -fsS https://open-vsx.org/api/svelte/svelte-vscode | jq -r .files.publicKey)
+          llave=$(curl -fsS "$id" | sed -n 2p)
+          grep -qF "$llave" elastic/ide/parches/*Open-VSX.patch || { echo "::error::Open VSX cambió su llave ($id): hay que actualizar el parche o no se podrán instalar extensiones."; exit 1; }
+
+  # El motor, para cada plataforma, con la interfaz recién compilada.
+  motor:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Falta el secreto FLOWLESS_TOKEN
+        env:
+          T: ${{ secrets.FLOWLESS_TOKEN }}
+        run: '[ -n "$T" ] || { echo "::error::Agrega el secreto FLOWLESS_TOKEN (lectura de arodriguez810/flowless) en Settings → Secrets → Actions de este repo."; exit 1; }'
+      - uses: actions/checkout@v4
+        with:
+          repository: arodriguez810/flowless
+          ref: ${{ env.FLOWLESS_REF }}
+          token: ${{ secrets.FLOWLESS_TOKEN }}
+          sparse-checkout: elastic
+      - name: El tag dice lo mismo que ide/VERSION
+        run: '[ "${FLOWLESS_REF#ide-v}" = "$(cat elastic/ide/VERSION)" ] || { echo "::error::$FLOWLESS_REF no coincide con elastic/ide/VERSION"; exit 1; }'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci && npm run build
+        working-directory: elastic/web
+      - run: node elastic/ide/extensiones/elastic-code/pruebas/probar.mjs "$PWD"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+      - name: Probar y compilar
+        working-directory: elastic
+        run: |
+          git config --global user.email ci@elastic && git config --global user.name ci
+          go vet ./... && go test ./...
+          mkdir -p motor
+          for d in windows/amd64 darwin/arm64 darwin/amd64 linux/amd64 linux/arm64; do
+            os=${d%/*}; arch=${d#*/}; n=elastic-code-$os-$arch; x=''
+            [ "$os" = windows ] && n=$n.exe && x='-H=windowsgui'
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -trimpath -buildvcs=false -ldflags "-s -w $x -X main.Version=$(cat ide/VERSION)" -o motor/$n .
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: motor
+          path: elastic/motor/*
+
+  compilar:
+    needs: motor
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { so: linux, arq: x64, go: linux-amd64, en: ubuntu-22.04 }
+          - { so: linux, arq: arm64, go: linux-arm64, en: ubuntu-22.04-arm }
+          - { so: win32, arq: x64, go: windows-amd64.exe, en: windows-2022 }
+          - { so: darwin, arq: arm64, go: darwin-arm64, en: macos-15 }
+          - { so: darwin, arq: x64, go: darwin-amd64, en: macos-15-intel }
+    runs-on: ${{ matrix.en }}
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Rutas largas (Windows)
+        if: matrix.so == 'win32'
+        run: git config --global core.longpaths true && git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+        with:
+          repository: arodriguez810/flowless
+          ref: ${{ env.FLOWLESS_REF }}
+          token: ${{ secrets.FLOWLESS_TOKEN }}
+          sparse-checkout: elastic
+      - uses: actions/download-artifact@v4
+        with:
+          name: motor
+          path: motor
+      - name: Código oficial de VS Code
+        run: |
+          tag=$(node -p "require('./elastic/ide/upstream.json').tag")
+          echo "TAG=$tag" >> "$GITHUB_ENV"; echo "VERSION=$(cat elastic/ide/VERSION)" >> "$GITHUB_ENV"
+          git init -q vscode
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' # Git Bash (Windows) toma «refs/…:archivo» por una lista de rutas y la deforma
+          git -C vscode fetch -q --depth 1 https://github.com/microsoft/vscode.git "refs/tags/$tag:refs/tags/$tag"
+          git -C vscode show "refs/tags/$tag:.nvmrc" > nvmrc
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: nvmrc
+      # Los equipos de un repo privado traen ~8 GB: sin esto el sistema mata al propio ejecutor.
+      - name: Memoria de intercambio (Linux)
+        if: matrix.so == 'linux'
+        run: |
+          # El disco libre es poco (~14 GB) y VS Code con sus dependencias ocupa casi todo: se quita lo que el equipo trae y no usamos.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift /usr/local/share/powershell /usr/local/julia* || true
+          sudo docker image prune -af >/dev/null 2>&1 || true
+          # El intercambio va al segundo disco (/mnt) si lo hay, para no quitarle espacio a la compilación.
+          d=/; [ -d /mnt ] && [ "$(df --output=avail -BG /mnt | tail -1 | tr -dc 0-9)" -gt 15 ] && d=/mnt
+          sudo fallocate -l 8G "$d/elastic.swap" && sudo chmod 600 "$d/elastic.swap" && sudo mkswap "$d/elastic.swap" >/dev/null && sudo swapon "$d/elastic.swap"
+          free -h; df -h / /mnt 2>/dev/null || true
+      - name: Librerías de compilación (Linux)
+        if: matrix.so == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential pkg-config libx11-dev libxkbfile-dev libsecret-1-dev libkrb5-dev fakeroot rpm
+      - name: Ponerle la capa
+        run: node elastic/ide/scripts/preparar.mjs --vscode vscode --motor "motor/elastic-code-${{ matrix.go }}"
+      # signtool viene con el SDK de Windows del equipo, pero fuera del PATH; VS Code lo usa para quitar firmas viejas.
+      - name: signtool en el PATH (Windows)
+        if: matrix.so == 'win32'
+        run: |
+          st=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64/signtool.exe 2>/dev/null | sort -V | tail -1)
+          if [ -n "$st" ]; then cygpath -w "$(dirname "$st")" >> "$GITHUB_PATH"; echo "signtool: $st"; else echo "::warning::No se encontró signtool: se omite quitar firmas."; fi
+      - name: Dependencias
+        working-directory: vscode
+        run: |
+          npm install -g --force corepack@latest && corepack enable
+          # Un corte de red bajando paquetes no debe tumbar la compilación entera.
+          for i in 1 2 3; do pnpm install --frozen-lockfile && exit 0; echo "::warning::pnpm install falló (intento $i)"; df -h . || true; sleep 20; done; exit 1
+      - name: Compilar
+        working-directory: vscode
+        env:
+          GOGC: 40
+          GOMEMLIMIT: 3GiB
+        run: |
+          # js-debug y compañía se bajan de su release en GitHub; con una galería en product.json se pedirían allí.
+          cp product.json ../p.json; MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' git show "refs/tags/$TAG:product.json" > product.json
+          node build/lib/builtInExtensions.ts; cp ../p.json product.json
+          node ../elastic/ide/scripts/incluidas.mjs --vscode .
+          # Igual que ide.sh: una entrada a la vez (todas juntas son 7 GB solo de esbuild) y Node con tope.
+          node -e 'const fs=require("fs"),f="build/next/index.ts",a="await Promise.all(allEntryPoints.map(bundleEntryPoint));",s=fs.readFileSync(f,"utf8");if(s.includes(a))fs.writeFileSync(f,s.replace(a,"for (const una of allEntryPoints) { await bundleEntryPoint(una); }"));else console.log("::warning::VS Code cambió "+f+": se empaqueta en paralelo y pedirá más memoria.")'
+          # Sin signtool, «no tiene firma» en vez de romper (el ejecutable lo firma después quien lo reparta).
+          node -e 'const fs=require("fs"),f="build/gulpfile.vscode.ts",a="proc.on(\x27error\x27, reject);\n\t\tproc.on(\x27exit\x27, code => resolve(code === 0));",s=fs.readFileSync(f,"utf8");if(s.includes(a))fs.writeFileSync(f,s.replace(a,"proc.on(\x27error\x27, () => resolve(false));\n\t\tproc.on(\x27exit\x27, code => resolve(code === 0));"))'
+          node --experimental-strip-types --max-old-space-size=5120 ./node_modules/gulp/bin/gulp.js vscode-${{ matrix.so }}-${{ matrix.arq }}-min
+          git checkout -q -- build/next/index.ts
+          # Los mapas de depuración (390 MB) no se reparten: el VS Code oficial tampoco los trae.
+          find ../VSCode-${{ matrix.so }}-${{ matrix.arq }} -ipath "*resources/app/*" -name '*.map' -delete || true
+      - name: Instaladores (Linux)
+        if: matrix.so == 'linux'
+        working-directory: vscode
+        run: |
+          mkdir -p ../entrega
+          for t in prepare-deb build-deb prepare-rpm build-rpm; do pnpm run gulp vscode-linux-${{ matrix.arq }}-$t; done
+          cp .build/linux/deb/*/deb/*.deb "../entrega/elastic-code-$VERSION-linux-${{ matrix.arq }}.deb"
+          cp "$(find .build/linux/rpm -name '*.rpm' | head -1)" "../entrega/elastic-code-$VERSION-linux-${{ matrix.arq }}.rpm"
+          tar -C .. -czf "../entrega/elastic-code-$VERSION-linux-${{ matrix.arq }}.tar.gz" VSCode-linux-${{ matrix.arq }}
+      - name: Instaladores (Windows)
+        if: matrix.so == 'win32'
+        working-directory: vscode
+        run: |
+          mkdir -p ../entrega
+          pnpm run gulp vscode-win32-x64-inno-updater
+          pnpm run gulp vscode-win32-x64-user-setup
+          cp .build/win32-x64/user-setup/*.exe "../entrega/elastic-code-$VERSION-windows-x64.exe"
+          (cd ../VSCode-win32-x64 && 7z a -tzip -bso0 "../entrega/elastic-code-$VERSION-windows-x64.zip" .)
+      # ⚠️ Sin firma un .app bajado no abre (Gatekeeper). Con MACOS_* firma con Developer ID; sin ellos, ad-hoc.
+      - name: Firmar y empaquetar (macOS)
+        if: matrix.so == 'darwin'
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          mkdir -p entrega; app="VSCode-darwin-${{ matrix.arq }}/Elastic Code.app"; id=-
+          if [ -n "$MACOS_CERT_P12" ]; then
+            echo "$MACOS_CERT_P12" | base64 --decode > cert.p12
+            security create-keychain -p ci ci.keychain && security default-keychain -s ci.keychain && security unlock-keychain -p ci ci.keychain
+            security import cert.p12 -k ci.keychain -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign; rm cert.p12
+            security set-key-partition-list -S apple-tool:,apple: -s -k ci ci.keychain >/dev/null
+            id=$(security find-identity -v -p codesigning ci.keychain | sed -n 's/.*"\(Developer ID Application:[^"]*\)".*/\1/p' | head -1)
+          fi
+          ent=vscode/build/azure-pipelines/darwin/app-entitlements.plist
+          if [ "$id" = - ]; then codesign --force --deep --sign - "$app"
+          else codesign --force --deep --options runtime --timestamp --entitlements "$ent" --sign "$id" "$app"; fi
+          codesign --verify --deep --strict "$app"
+          z="entrega/elastic-code-$VERSION-macos-${{ matrix.arq }}.zip"
+          ditto -c -k --norsrc --keepParent "$app" "$z"
+          if [ "$id" != - ] && [ -n "$APPLE_ID" ]; then
+            xcrun notarytool submit "$z" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+            xcrun stapler staple "$app"; rm "$z"; ditto -c -k --norsrc --keepParent "$app" "$z"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: entrega-${{ matrix.so }}-${{ matrix.arq }}
+          path: entrega/*
+          if-no-files-found: error
+
+  publicar:
+    needs: compilar
+    if: github.event_name == 'push' || inputs.publicar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: arodriguez810/flowless
+          ref: ${{ env.FLOWLESS_REF }}
+          token: ${{ secrets.FLOWLESS_TOKEN }}
+          sparse-checkout: elastic
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: entrega-*
+          path: entrega
+          merge-multiple: true
+      - run: (cd entrega && sha256sum * > SHA256SUMS.txt) && echo "BASE=$(jq -r .tag elastic/ide/upstream.json)" >> "$GITHUB_ENV"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.FLOWLESS_REF }}
+          target_commitish: main
+          name: Elastic Code IDE ${{ env.FLOWLESS_REF }}
+          body: Basado en VS Code ${{ env.BASE }}.
+          prerelease: true
+          make_latest: 'false'
+          files: entrega/*
