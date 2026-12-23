@@ -119,7 +119,7 @@ jobs:
           - { so: linux, arq: x64, go: linux-amd64, en: ubuntu-22.04 }
           - { so: linux, arq: arm64, go: linux-arm64, en: ubuntu-22.04-arm }
           - { so: win32, arq: x64, go: windows-amd64.exe, en: windows-2022 }
-          - { so: darwin, arq: arm64, go: darwin-arm64, en: macos-15 }
+          - { so: darwin, arq: arm64, go: darwin-arm64, en: macos-14 }
           - { so: darwin, arq: x64, go: darwin-amd64, en: macos-15-intel }
     runs-on: ${{ matrix.en }}
     timeout-minutes: 150
